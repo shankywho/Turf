@@ -1,0 +1,28 @@
+# Environment files
+.env
+.env.local
+.env.*.local
+web/.env
+web/.env.local
+web/.env.*.local
+
+# Go build outputs & coverage
+backend/server
+backend/bin/
+backend/*.exe
+backend/*.test
+*.out
+coverage.txt
+coverage.html
+
+# Node / Frontend
+web/node_modules/
+web/dist/
+web/dist-ssr/
+*.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
