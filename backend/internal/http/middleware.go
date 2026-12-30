@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,6 +65,27 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	n, err := sr.ResponseWriter.Write(p)
 	sr.bytes += n
 	return n, err
+}
+
+// Hijack forwards connection hijacking so WebSocket upgrades work through RequestLogger.
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := sr.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	return h.Hijack()
+}
+
+// Flush forwards streaming flushes to the underlying ResponseWriter when supported.
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap exposes the underlying ResponseWriter to http.ResponseController.
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
 }
 
 // RequestLogger logs structured JSON request summaries without logging Authorization headers or tokens.
