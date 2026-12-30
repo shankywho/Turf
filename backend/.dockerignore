@@ -1,0 +1,11 @@
+.env
+.env.*
+.git
+*.test
+*.out
+coverage.txt
+coverage.html
+tmp/
+server
+bin/
+.DS_Store
