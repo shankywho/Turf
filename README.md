@@ -4,7 +4,8 @@ A real-time shared **40×25 (1,000-block)** territory capture board. Click a til
 
 Go · PostgreSQL 16 · Redis 7 · React · TypeScript · Canvas
 
-- **Live demo:** pending deployment
+- **Live demo:** https://turf-web-psi.vercel.app
+- **API:** https://turf-api-v4ik.onrender.com
 - **Repository:** https://github.com/shankywho/Turf
 
 ## Contents
