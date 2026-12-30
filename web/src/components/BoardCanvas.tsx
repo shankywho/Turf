@@ -6,6 +6,14 @@ import {
   useRef,
 } from "react";
 import {
+  dampedShakeOffset,
+  drawPendingRing,
+  drawRipple,
+  drawShieldOverlay,
+  easeOutCubic,
+} from "../lib/animations";
+import { contrastInk, hexToRgba } from "../lib/color";
+import {
   BOARD_PIXEL_HEIGHT,
   BOARD_PIXEL_WIDTH,
   CELL_SIZE,
@@ -19,6 +27,7 @@ import { BOARD_HEIGHT, BOARD_WIDTH } from "../types/protocol";
 import type { BoardStore } from "../state/boardStore";
 
 const DRAG_THRESHOLD_PX = 5;
+const REJECT_FLASH_COLOR = "#B44332";
 
 export interface BoardCanvasHandle {
   zoomIn: () => void;
@@ -47,6 +56,8 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
       h: window.innerHeight,
     });
     const hasInitializedCamera = useRef(false);
+    const rafRef = useRef<number | null>(null);
+    const reducedMotionRef = useRef(false);
 
     const pointersRef = useRef<Map<number, ActivePointer>>(new Map());
     const dragStartRef = useRef<{ x: number; y: number; tx: number; ty: number; moved: boolean } | null>(null);
@@ -61,15 +72,35 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
       [onZoomChange],
     );
 
-    const draw = useCallback(() => {
+    const drawFrame = useCallback(() => {
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (!canvas) return false;
       const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+      if (!ctx) return false;
+
+      const nowMs = Date.now();
+      const serverNow = store.estimatedServerNowMs();
+      const shieldDuration = store.rules.shieldMs || 5000;
+      const reducedMotion = reducedMotionRef.current;
 
       const { w, h } = sizeRef.current;
       const cam = cameraRef.current;
+      const invScale = 1 / cam.scale;
       const dpr = window.devicePixelRatio || 1;
+      const screenCellSize = CELL_SIZE * cam.scale;
+
+      // Index active pops and shakes by blockId for O(1) lookup during tile pass.
+      store.pruneExpiredEffects(nowMs);
+      const popByBlock = new Map<number, number>();
+      if (!reducedMotion) {
+        for (const p of store.pops) {
+          popByBlock.set(p.blockId, (nowMs - p.startedAtMs) / p.durationMs);
+        }
+      }
+      const shakeByBlock = new Map<number, number>();
+      for (const s of store.shakes) {
+        shakeByBlock.set(s.blockId, (nowMs - s.startedAtMs) / s.durationMs);
+      }
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -90,36 +121,88 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
 
       ctx.save();
       ctx.shadowColor = "rgba(31, 30, 26, 0.08)";
-      ctx.shadowBlur = 24 / cam.scale;
-      ctx.shadowOffsetY = 8 / cam.scale;
+      ctx.shadowBlur = 24 * invScale;
+      ctx.shadowOffsetY = 8 * invScale;
       ctx.fillStyle = "#FAF9F6";
       roundRect(ctx, fx, fy, fw, fh, 10);
       ctx.fill();
       ctx.restore();
 
       ctx.strokeStyle = "#E2E0D8";
-      ctx.lineWidth = Math.max(0.75, 1 / cam.scale);
+      ctx.lineWidth = Math.max(0.75, invScale);
       roundRect(ctx, fx, fy, fw, fh, 10);
       ctx.stroke();
 
-      // Draw unclaimed base surface
+      // Unclaimed base surface
       ctx.fillStyle = "#F2F0EA";
       ctx.fillRect(0, 0, BOARD_PIXEL_WIDTH, BOARD_PIXEL_HEIGHT);
 
-      // Render tiles
+      // Render claimed tiles
+      let anyShieldActive = false;
       const blocks = store.blocks;
+      const selfId = store.self?.id ?? null;
+
       for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i];
         if (!b.ownerId) continue;
         const owner = store.users.get(b.ownerId);
         if (!owner) continue;
-        ctx.fillStyle = owner.color;
-        ctx.fillRect(b.x * CELL_SIZE, b.y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+
+        const shakeProgress = shakeByBlock.get(b.id);
+        const popProgress = popByBlock.get(b.id);
+
+        const shakeX = !reducedMotion && shakeProgress !== undefined ? dampedShakeOffset(shakeProgress) : 0;
+        const scale = popProgress !== undefined ? 0.86 + 0.14 * easeOutCubic(popProgress) : 1;
+
+        const px = b.x * CELL_SIZE + shakeX;
+        const py = b.y * CELL_SIZE;
+
+        if (scale !== 1) {
+          const drawSize = CELL_SIZE * scale;
+          const offset = (CELL_SIZE - drawSize) / 2;
+          ctx.fillStyle = owner.color;
+          ctx.fillRect(px + offset, py + offset, drawSize, drawSize);
+        } else {
+          ctx.fillStyle = owner.color;
+          ctx.fillRect(px, py, CELL_SIZE, CELL_SIZE);
+        }
+
+        // Subtle own-tile inset keyline for colorblind & crowded-board clarity
+        if (selfId && b.ownerId === selfId) {
+          const ink = contrastInk(owner.color);
+          ctx.strokeStyle = hexToRgba(ink, 0.45);
+          ctx.lineWidth = Math.max(1.0, 1.5 * invScale);
+          ctx.strokeRect(
+            px + 2 * invScale,
+            py + 2 * invScale,
+            CELL_SIZE - 4 * invScale,
+            CELL_SIZE - 4 * invScale,
+          );
+        }
+
+        // Shield countdown hatch + progress bar
+        if (b.lockedUntilMs > serverNow) {
+          anyShieldActive = true;
+          const ratio = (b.lockedUntilMs - serverNow) / shieldDuration;
+          drawShieldOverlay(ctx, b.x, b.y, owner.color, ratio, invScale);
+        }
+
+        // Subtle owner initial when zoomed in sufficiently
+        if (screenCellSize >= 26) {
+          const initial = owner.displayName.trim().charAt(0).toUpperCase();
+          if (initial) {
+            ctx.fillStyle = hexToRgba(contrastInk(owner.color), 0.78);
+            ctx.font = `600 ${Math.round(CELL_SIZE * 0.42)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(initial, px + CELL_SIZE / 2, py + CELL_SIZE / 2 + 0.5);
+          }
+        }
       }
 
       // Hairline grid lines
       ctx.strokeStyle = "rgba(31, 30, 26, 0.08)";
-      ctx.lineWidth = Math.max(0.5, 0.85 / cam.scale);
+      ctx.lineWidth = Math.max(0.5, 0.85 * invScale);
       ctx.beginPath();
       for (let x = 0; x <= BOARD_WIDTH; x++) {
         const px = x * CELL_SIZE;
@@ -133,6 +216,39 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
       }
       ctx.stroke();
 
+      // Pending optimistic rings (never solid fill before ACK/delta)
+      for (const [blockId, pending] of store.pendingBlocks) {
+        const b = blocks[blockId];
+        if (!b) continue;
+        drawPendingRing(ctx, b.x, b.y, pending.color, nowMs, invScale, reducedMotion);
+      }
+
+      // Conflict rejection rust-red flash borders
+      for (const [blockId, progress] of shakeByBlock) {
+        const b = blocks[blockId];
+        if (!b) continue;
+        const alpha = (1 - progress) * 0.9;
+        const shakeX = reducedMotion ? 0 : dampedShakeOffset(progress);
+        ctx.strokeStyle = hexToRgba(REJECT_FLASH_COLOR, alpha);
+        ctx.lineWidth = Math.max(1.8, 2.6 * invScale);
+        ctx.strokeRect(
+          b.x * CELL_SIZE + shakeX + 1 * invScale,
+          b.y * CELL_SIZE + 1 * invScale,
+          CELL_SIZE - 2 * invScale,
+          CELL_SIZE - 2 * invScale,
+        );
+      }
+
+      // Remote capture expanding hairline ripples
+      if (!reducedMotion) {
+        for (const r of store.ripples) {
+          const b = blocks[r.blockId];
+          if (!b) continue;
+          const progress = (nowMs - r.startedAtMs) / r.durationMs;
+          drawRipple(ctx, b.x, b.y, r.color, progress, invScale);
+        }
+      }
+
       // Hover & keyboard focus outlines
       const activeIds: number[] = [];
       if (store.hoveredBlockId !== null) activeIds.push(store.hoveredBlockId);
@@ -143,17 +259,37 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
         const b = blocks[id];
         if (!b) continue;
         ctx.strokeStyle = "#1F1E1A";
-        ctx.lineWidth = Math.max(1.25, 2 / cam.scale);
+        ctx.lineWidth = Math.max(1.25, 2 * invScale);
         ctx.strokeRect(
-          b.x * CELL_SIZE + 0.75 / cam.scale,
-          b.y * CELL_SIZE + 0.75 / cam.scale,
-          CELL_SIZE - 1.5 / cam.scale,
-          CELL_SIZE - 1.5 / cam.scale,
+          b.x * CELL_SIZE + 0.75 * invScale,
+          b.y * CELL_SIZE + 0.75 * invScale,
+          CELL_SIZE - 1.5 * invScale,
+          CELL_SIZE - 1.5 * invScale,
         );
       }
 
       ctx.restore();
+
+      const hasEffects =
+        store.pendingBlocks.size > 0 ||
+        store.ripples.length > 0 ||
+        store.pops.length > 0 ||
+        store.shakes.length > 0 ||
+        anyShieldActive;
+      return hasEffects;
     }, [store]);
+
+    // On-demand RAF scheduler: drops to 0 idle ticks when no animation/shield is active.
+    const scheduleDraw = useCallback(() => {
+      if (rafRef.current !== null) return;
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        const keepRunning = drawFrame();
+        if (keepRunning) {
+          scheduleDraw();
+        }
+      });
+    }, [drawFrame]);
 
     const applyZoom = useCallback(
       (factor: number, sx?: number, sy?: number) => {
@@ -162,17 +298,17 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
         const cy = sy ?? h / 2;
         cameraRef.current = zoomAtPoint(cameraRef.current, cx, cy, factor);
         reportZoom(cameraRef.current);
-        draw();
+        scheduleDraw();
       },
-      [draw, reportZoom],
+      [scheduleDraw, reportZoom],
     );
 
     const resetView = useCallback(() => {
       const { w, h } = sizeRef.current;
       cameraRef.current = fitViewport(w, h);
       reportZoom(cameraRef.current);
-      draw();
-    }, [draw, reportZoom]);
+      scheduleDraw();
+    }, [scheduleDraw, reportZoom]);
 
     useImperativeHandle(
       ref,
@@ -183,6 +319,17 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
       }),
       [applyZoom, resetView],
     );
+
+    useEffect(() => {
+      const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+      reducedMotionRef.current = mq.matches;
+      const onChange = (e: MediaQueryListEvent) => {
+        reducedMotionRef.current = e.matches;
+        scheduleDraw();
+      };
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }, [scheduleDraw]);
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -210,19 +357,23 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
             maxScale: updatedFit.maxScale,
           };
         }
-        draw();
+        scheduleDraw();
       };
 
       const observer = new ResizeObserver(resize);
       observer.observe(canvas);
       resize();
 
-      const unsub = store.subscribeRender(draw);
+      const unsub = store.subscribeRender(scheduleDraw);
       return () => {
         observer.disconnect();
         unsub();
+        if (rafRef.current !== null) {
+          window.cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
       };
-    }, [draw, reportZoom, store]);
+    }, [scheduleDraw, reportZoom, store]);
 
     // Non-passive wheel listener for smooth anchored zoom
     useEffect(() => {
@@ -300,7 +451,7 @@ export const BoardCanvas = forwardRef<BoardCanvasHandle, BoardCanvasProps>(
             tx: dragStartRef.current.tx + dx,
             ty: dragStartRef.current.ty + dy,
           };
-          draw();
+          scheduleDraw();
           return;
         }
       }
