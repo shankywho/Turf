@@ -1,56 +1,102 @@
-import { useEffect, useState } from "react";
-
-type BackendState = "connecting" | "ready" | "offline";
-
-const STATUS_LABELS: Record<BackendState, string> = {
-  connecting: "Connecting",
-  ready: "Backend Ready",
-  offline: "Offline",
-};
-
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://localhost:8080").replace(/\/+$/, "");
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ActivityPill } from "./components/ActivityPill";
+import { BoardCanvas, type BoardCanvasHandle } from "./components/BoardCanvas";
+import { BoardControls } from "./components/BoardControls";
+import { InspectorPill } from "./components/InspectorPill";
+import { LeaderboardCard } from "./components/LeaderboardCard";
+import { ReconnectBanner } from "./components/ReconnectBanner";
+import { TopStatusPill } from "./components/TopStatusPill";
+import { WSClient } from "./lib/wsClient";
+import { BoardStore } from "./state/boardStore";
+import type { User } from "./types/protocol";
 
 export function App() {
-  const [status, setStatus] = useState<BackendState>("connecting");
+  const storeRef = useRef<BoardStore | null>(null);
+  if (!storeRef.current) {
+    storeRef.current = new BoardStore();
+  }
+  const store = storeRef.current;
+
+  const clientRef = useRef<WSClient | null>(null);
+  const canvasRef = useRef<BoardCanvasHandle | null>(null);
+  const [zoomPercent, setZoomPercent] = useState(100);
+
+  const snap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
   useEffect(() => {
-    const controller = new AbortController();
+    const client = new WSClient(store);
+    clientRef.current = client;
+    client.start();
+    return () => {
+      client.dispose();
+      clientRef.current = null;
+    };
+  }, [store]);
 
-    async function checkHealth() {
-      try {
-        const res = await fetch(`${API_BASE_URL}/healthz`, {
-          method: "GET",
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          setStatus("offline");
-          return;
-        }
-        const data = (await res.json()) as { status?: string };
-        setStatus(data.status === "ok" ? "ready" : "offline");
-      } catch {
-        if (!controller.signal.aborted) {
-          setStatus("offline");
-        }
-      }
-    }
-
-    void checkHealth();
-    return () => controller.abort();
+  const handleCapture = useCallback((blockId: number) => {
+    void clientRef.current?.captureBlock(blockId);
   }, []);
 
+  const handleRename = useCallback(async (displayName: string): Promise<User> => {
+    if (!clientRef.current) {
+      throw new Error("Connection unavailable");
+    }
+    return clientRef.current.renameSelf(displayName);
+  }, []);
+
+  const leaderboard = useMemo(
+    () => store.computeLeaderboard(5),
+    // Recompute whenever board snapshot version bumps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, snap.version],
+  );
+
+  const activeInspectorBlockId = snap.hoveredBlockId ?? snap.focusedBlockId;
+
   return (
-    <div className="app-shell">
-      <header className="top-bar">
-        <h1 className="wordmark">Turf</h1>
-        <span className="status-badge" role="status" aria-live="polite">
-          <span className="status-dot" data-state={status} aria-hidden="true" />
-          {STATUS_LABELS[status]}
-        </span>
-      </header>
-      <main className="placeholder-main">
-        <span>40×25 shared board shell — Phase 1 foundation ready.</span>
-      </main>
+    <div className="turf-workspace">
+      <BoardCanvas
+        ref={canvasRef}
+        store={store}
+        onCapture={handleCapture}
+        onZoomChange={setZoomPercent}
+      />
+
+      <TopStatusPill
+        connectionState={snap.connectionState}
+        onlineCount={snap.onlineCount}
+        claimedCount={snap.claimedCount}
+        totalBlocks={snap.totalBlocks}
+      />
+
+      <ReconnectBanner connectionState={snap.connectionState} />
+
+      <LeaderboardCard
+        entries={leaderboard}
+        claimedCount={snap.claimedCount}
+        self={snap.self}
+        onRename={handleRename}
+      />
+
+      <ActivityPill activity={snap.lastActivity} />
+
+      <InspectorPill
+        store={store}
+        blockId={activeInspectorBlockId}
+        cooldownUntilMs={snap.cooldownUntilMs}
+        feedback={snap.lastFeedback}
+      />
+
+      <BoardControls
+        zoomPercent={zoomPercent}
+        onZoomIn={() => canvasRef.current?.zoomIn()}
+        onZoomOut={() => canvasRef.current?.zoomOut()}
+        onFit={() => canvasRef.current?.resetView()}
+      />
+
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {snap.lastFeedback ? snap.lastFeedback.text : ""}
+      </div>
     </div>
   );
 }
