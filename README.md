@@ -11,23 +11,83 @@ A real-time shared **40×25 (1,000-block)** territory capture board.
 - **5-second capture shield:** Claiming a tile sets `locked_until = NOW() + 5s` (shown as a diagonal hatch and countdown bar). Unlocked tiles can be stolen by anyone.
 - **600ms user cooldown:** Each player shares a 600ms cooldown across the board. Own-tile clicks return `ALREADY_OWNED` without extending the shield or burning cooldown.
 
-## How It Works
+## Architecture
 
-```text
-Browser (Vercel)                       Go Backend (Railway)
-React + Vite + DPR <canvas>  ◄─WSS──►  chi + coder/websocket Hub
-                             ◄─REST─►  Session & Catch-up API
-                                            │            │
-                                     pgx/v5 ▼            ▼ go-redis/v9
-                                     PostgreSQL 16    Redis 7
-                                     (source of       (Pub/Sub, Lua
-                                      truth + seq)     guard, presence)
+```mermaid
+flowchart TD
+  subgraph Clients["Browser Clients (Vercel · Vite + React)"]
+    UserA["Client A (DPR canvas + HUD, boardStore + wsClient, localStorage token)"]
+    UserB["Client B (second browser / mobile tab)"]
+  end
+
+  subgraph Backend["Go Backend (Railway · Stateless Replicas)"]
+    subgraph RepA["Replica A (backend/cmd/server)"]
+      HTTPA["chi/v5 HTTP API (CORS, IP rate limit, RequestLogger + Hijacker)"]
+      HubA["ws.Hub (subscribe-before-snapshot, bounded send queues)"]
+      SvcA["game.Service + session.Store (name sanitizer, color allocator)"]
+      BgA["Background loops (presence heartbeat + board_events pruning)"]
+    end
+    subgraph RepB["Replica B (second Go instance)"]
+      APIHubB["chi/v5 API + ws.Hub + game.Service + bg loops"]
+    end
+  end
+
+  subgraph Data["Data & Coordination"]
+    PG["PostgreSQL 16 (blocks, board_meta, board_events, users, schema_migrations)"]
+    Guard["Redis 7 Lua Guard (cd:{uid}, inflight:{uid}, idem:{uid}:reqId)"]
+    Bus["Redis 7 Pub/Sub (channel: board:deltas)"]
+    Pres["Redis 7 Presence + Rate Limit (presence:users, rl:session:ip:bucket)"]
+  end
+
+  subgraph Ops["Testing, CI & Local Infra"]
+    CI["GitHub Actions CI (go test -race -p 1 + live PG/Redis + web checks)"]
+    LG["cmd/loadgen (50 WS bots -> convergence hash + latency)"]
+    DC["Docker Compose (postgres:16-alpine + redis:7-alpine)"]
+  end
+
+  UserA <-->|"WSS /ws (auth, capture, snapshot, delta, ack/reject, ping)"| HubA
+  UserA -->|"HTTPS REST (/api/session, /api/me, /api/events, /healthz, /readyz)"| HTTPA
+  UserB <-->|"WSS /ws + HTTPS REST"| APIHubB
+
+  HTTPA --> SvcA
+  HubA --> SvcA
+  BgA --> SvcA
+
+  SvcA <-->|"Single-CTE FOR UPDATE, REPEATABLE READ snapshot, catch-up, prune"| PG
+  APIHubB <-->|"Atomic capture, snapshot, events, auth/rename"| PG
+
+  SvcA -->|"Lua acquire / finalize (fail-closed)"| Guard
+  APIHubB -->|"Lua acquire / finalize (fail-closed)"| Guard
+
+  SvcA -->|"Publish delta / profile_updated"| Bus
+  Bus -->|"Fan-out to Replica A"| HubA
+  Bus -->|"Fan-out to Replica B"| APIHubB
+
+  HTTPA <-->|"INCR + EXPIRE NX"| Pres
+  BgA <-->|"Heartbeat + Count"| Pres
+  APIHubB <-->|"Presence + rate limit"| Pres
+
+  CI -.->|"verifies"| RepA
+  CI -.->|"verifies"| RepB
+  LG -.->|"load tests"| HTTPA
+  DC -.->|"local mirror"| PG
+  DC -.->|"local mirror"| Bus
 ```
 
-- **Go (`chi`, `pgx/v5`, `coder/websocket`, `go-redis/v9`):** Lightweight goroutine-per-connection WebSocket hub with native `-race` verification and clean graceful shutdown.
-- **PostgreSQL 16:** Authoritative state (`blocks`, `users`, `board_meta`, `board_events`) with advisory-locked embedded migrations and an idempotent 1,000-block seed.
-- **Redis 7:** Cross-replica `board:deltas` Pub/Sub fan-out, cluster-safe `{uid}` Lua capture guard (idempotency, cooldown, in-flight lock), and sorted-set multi-tab presence.
-- **HTML5 `<canvas>` (React + Vite + TypeScript):** DPR-scaled 60 FPS board with on-demand `requestAnimationFrame` (zero idle ticks), anchored pan/zoom, keyboard navigation, and floating warm-paper HUD pills.
+*End-to-end Turf architecture: browser clients connect over WSS and HTTPS to stateless Go replicas backed by PostgreSQL 16 as the single source of truth and Redis 7 for Lua capture guards, cross-replica Pub/Sub fan-out, presence, and IP rate limiting.*
+
+| Layer | Tool / Library | Role in Turf | Why This Choice |
+| --- | --- | --- | --- |
+| Frontend & build | `react` (`^18.3.1`), `typescript` (`^5.6.3`), `vite` (`^6.0.5`) | SPA shell, floating HUD pills, `useSyncExternalStore` bindings, typed wire contracts | Fast static bundle on Vercel without heavier SSR meta-framework overhead |
+| Board rendering | HTML5 `<canvas>` (DPR-scaled, on-demand `requestAnimationFrame`) | Renders 40×25 grid, shield hatches, pending rings, ripples, pan/zoom, keyboard nav | Smooth 60 FPS with zero idle ticks and no 1,000-node DOM layout thrash |
+| Client testing | `vitest` (`^4.1.12`) | Unit tests for `boardStore` ordering invariants, viewport math, color contrast | Native Vite/TS integration with fast deterministic execution |
+| Backend runtime & HTTP | `go` (`1.26.7`), `chi/v5` (`v5.5.0`), stdlib `log/slog` | Stateless REST + WS server, strict CORS, panic recovery, JSON logging, graceful shutdown | Lightweight goroutines + native `-race` detector; avoids serverless WS duration caps |
+| WebSockets | `github.com/coder/websocket` (`v1.8.17`) | Full-duplex `/ws` hub with read limits, ping/pong, context-aware writes, clean closes | First-class `context.Context` support and zero external deps over `gorilla/websocket` |
+| Database & driver | PostgreSQL 16 (`postgres:16-alpine`), `pgx/v5` (`v5.14.1`), raw SQL + `//go:embed` | Authoritative `blocks`/`board_meta`/`board_events`/`users` state + advisory-locked migrations | Strict `FOR UPDATE` row locks, single-CTE atomic writes, MVCC snapshots, zero ORM overhead |
+| Coordination & Pub/Sub | Redis 7 (`redis:7-alpine`), `go-redis/v9` (`v9.24.1`), embedded Lua scripts | `board:deltas` fan-out, `{uid}` cooldown/lease/idempotency guard, `presence:users`, rate limiting | Sub-millisecond multi-replica coordination without Kafka or divergent in-memory maps |
+| Identity & security | `google/uuid` (`v1.6.0`), `crypto/rand` + SHA-256 bearer tokens, exact `Origin` allowlist, Unicode control/bidi stripping | Anonymous lazy sessions (`users.token_hash`), safe display names, origin-checked CORS & WS | Avoids cross-site cookie blocking in Safari/Brave on split origins (`vercel.app` ↔ Railway) |
+| Testing & benchmarking | `go test -race`, `miniredis/v2` (`v2.41.0`), 2-replica integration suite, `backend/cmd/loadgen` | Executes real Lua without Docker, proves cross-replica invariants, measures RTT & convergence | Catches real races and router bugs (like `http.Hijacker` stripping in `7d52acd`) before deploy |
+| Infra, CI & deployment | Docker Compose, GitHub Actions (`.github/workflows/ci.yml`), `backend/Dockerfile` + `backend/railway.toml`, `web/vercel.json` | Local PG/Redis mirror, CI with live service containers, split deploy configs (live URL pending) | Reproducible builds and automated race/integration checks on every push to `main` |
 
 ## Real-Time Updates & Conflict Resolution
 
