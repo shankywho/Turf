@@ -1,0 +1,43 @@
+databases:
+  - name: turf-db
+    databaseName: turf
+    user: turf
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"
+
+services:
+  - type: keyvalue
+    name: turf-redis
+    plan: free
+    region: oregon
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  - type: web
+    name: turf-api
+    runtime: docker
+    plan: free
+    region: oregon
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /readyz
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: turf-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: turf-redis
+          property: connectionString
+      - key: TRUST_PROXY
+        value: "true"
+      - key: LOG_LEVEL
+        value: info
+      - key: RATE_LIMIT_SESSION_PER_MIN
+        value: "10"
+      - key: ALLOWED_ORIGINS
+        value: http://localhost:5173
