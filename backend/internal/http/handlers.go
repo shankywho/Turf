@@ -7,11 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/shankywho/turf/backend/internal/game"
+	"github.com/shankywho/turf/backend/internal/protocol"
 	"github.com/shankywho/turf/backend/internal/session"
 )
 
@@ -24,6 +26,16 @@ type SessionStore interface {
 	UpdateDisplayName(ctx context.Context, userID uuid.UUID, sanitizedName string) (session.User, error)
 }
 
+// EventsStore provides ordered event catch-up queries for GET /api/events.
+type EventsStore interface {
+	LoadEventsSince(ctx context.Context, sinceSeq int64) (game.EventsPage, error)
+}
+
+// EventPublisher publishes internal BusEvents (e.g., profile_updated).
+type EventPublisher interface {
+	Publish(ctx context.Context, ev protocol.BusEvent) error
+}
+
 // Pinger abstracts dependency health checks for /readyz.
 type Pinger interface {
 	Ping(ctx context.Context) error
@@ -31,10 +43,13 @@ type Pinger interface {
 
 // Handlers groups HTTP route handlers and their minimal dependencies.
 type Handlers struct {
-	sessions SessionStore
-	pg       Pinger
-	redis    Pinger
-	logger   *slog.Logger
+	sessions   SessionStore
+	events     EventsStore
+	bus        EventPublisher
+	isBusReady func() bool
+	pg         Pinger
+	redis      Pinger
+	logger     *slog.Logger
 }
 
 // NewHandlers constructs Handlers.
@@ -47,12 +62,24 @@ func NewHandlers(sessions SessionStore, pg Pinger, redis Pinger, logger *slog.Lo
 	}
 }
 
+// SetEventsStore wires the optional events store for GET /api/events.
+func (h *Handlers) SetEventsStore(events EventsStore) {
+	h.events = events
+}
+
+// SetEventBus wires the optional Pub/Sub publisher and readiness check.
+func (h *Handlers) SetEventBus(pub EventPublisher, isReady func() bool) {
+	h.bus = pub
+	h.isBusReady = isReady
+}
+
 // RouterConfig configures middleware for NewRouter.
 type RouterConfig struct {
 	AllowedOrigins        []string
 	TrustProxy            bool
 	RateLimitSessionPerMin int
 	RateLimiter           RateLimitCounter
+	WSHandler             http.HandlerFunc
 	Logger                *slog.Logger
 }
 
@@ -66,9 +93,16 @@ func NewRouter(h *Handlers, cfg RouterConfig) http.Handler {
 	r.Get("/healthz", h.Healthz)
 	r.Get("/readyz", h.Readyz)
 
+	if cfg.WSHandler != nil {
+		// WS authenticates via first frame and checks Origin inside the WS handler.
+		r.Get("/ws", cfg.WSHandler)
+	}
+
 	r.Route("/api", func(api chi.Router) {
 		api.With(RateLimitSession(cfg.RateLimiter, cfg.RateLimitSessionPerMin, time.Minute, cfg.TrustProxy, cfg.Logger)).
 			Post("/session", h.CreateSession)
+
+		api.Get("/events", h.GetEvents)
 
 		api.Group(func(authed chi.Router) {
 			authed.Use(BearerAuth(h.sessions))
@@ -94,6 +128,7 @@ func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
 
 	pgStatus := "ok"
 	redisStatus := "ok"
+	busStatus := "ok"
 	ready := true
 
 	if h.pg == nil || h.pg.Ping(ctx) != nil {
@@ -102,6 +137,10 @@ func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.redis == nil || h.redis.Ping(ctx) != nil {
 		redisStatus = "error"
+		ready = false
+	}
+	if h.isBusReady != nil && !h.isBusReady() {
+		busStatus = "unavailable"
 		ready = false
 	}
 
@@ -116,6 +155,60 @@ func (h *Handlers) Readyz(w http.ResponseWriter, r *http.Request) {
 		"status":   overall,
 		"postgres": pgStatus,
 		"redis":    redisStatus,
+		"bus":      busStatus,
+	})
+}
+
+// GetEvents handles GET /api/events?since=<seq> for bounded delta catch-up.
+func (h *Handlers) GetEvents(w http.ResponseWriter, r *http.Request) {
+	if h.events == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "events store unavailable",
+		})
+		return
+	}
+
+	sinceRaw := r.URL.Query().Get("since")
+	if sinceRaw == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "missing since query parameter",
+		})
+		return
+	}
+	sinceSeq, err := strconv.ParseInt(sinceRaw, 10, 64)
+	if err != nil || sinceSeq < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "since must be a non-negative integer",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	page, err := h.events.LoadEventsSince(ctx, sinceSeq)
+	if err != nil {
+		if errors.Is(err, game.ErrResyncRequired) {
+			writeJSON(w, http.StatusGone, map[string]any{
+				"error":          "resync_required",
+				"resyncRequired": true,
+				"currentSeq":     page.CurrentSeq,
+			})
+			return
+		}
+		if h.logger != nil {
+			h.logger.Error("failed to load events", "error", err, "since", sinceSeq)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "failed to load events",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"currentSeq":   page.CurrentSeq,
+		"serverTimeMs": page.ServerTimeMs,
+		"events":       page.Events,
 	})
 }
 
@@ -219,7 +312,23 @@ func (h *Handlers) PatchMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Phase 2: publish profile_updated over EventBus
+	if h.bus != nil {
+		msg := protocol.ProfileUpdatedMessage{
+			Type: protocol.TypeProfileUpdated,
+			User: protocol.UserDTO{
+				ID:          updated.ID.String(),
+				DisplayName: updated.DisplayName,
+				Color:       updated.ColorHex,
+			},
+		}
+		if ev, evErr := protocol.NewBusEvent(protocol.BusKindProfileUpdated, 0, msg); evErr == nil {
+			pubCtx, pubCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if pubErr := h.bus.Publish(pubCtx, ev); pubErr != nil && h.logger != nil {
+				h.logger.Warn("failed to publish profile_updated event", "error", pubErr, "user_id", updated.ID)
+			}
+			pubCancel()
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": updated,

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shankywho/turf/backend/internal/game"
+	"github.com/shankywho/turf/backend/internal/protocol"
 	"github.com/shankywho/turf/backend/internal/session"
 )
 
@@ -269,5 +271,112 @@ func TestRateLimiter429AndFailClosed503(t *testing.T) {
 	router.ServeHTTP(rec503, req503)
 	if rec503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when rate limiter fails, got %d", rec503.Code)
+	}
+}
+
+type fakeEventsStore struct {
+	page game.EventsPage
+	err  error
+}
+
+func (f fakeEventsStore) LoadEventsSince(_ context.Context, _ int64) (game.EventsPage, error) {
+	return f.page, f.err
+}
+
+type fakeEventPublisher struct {
+	events []protocol.BusEvent
+}
+
+func (f *fakeEventPublisher) Publish(_ context.Context, ev protocol.BusEvent) error {
+	f.events = append(f.events, ev)
+	return nil
+}
+
+func TestGetEventsAndResyncRequired(t *testing.T) {
+	h := NewHandlers(newFakeSessionStore(), fakePinger{}, fakePinger{}, nil)
+	h.SetEventsStore(fakeEventsStore{
+		page: game.EventsPage{
+			CurrentSeq:   5,
+			ServerTimeMs: 12345,
+			Events:       []protocol.DeltaMessage{{Type: protocol.TypeDelta, Seq: 5, BlockID: 1}},
+		},
+	})
+	router := NewRouter(h, RouterConfig{
+		AllowedOrigins:         []string{"http://localhost:5173"},
+		RateLimitSessionPerMin: 10,
+		RateLimiter:            &fakeRateLimiter{},
+	})
+
+	// Missing since -> 400
+	recMissing := httptest.NewRecorder()
+	router.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "/api/events", nil))
+	if recMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing since, got %d", recMissing.Code)
+	}
+
+	// Negative since -> 400
+	recNeg := httptest.NewRecorder()
+	router.ServeHTTP(recNeg, httptest.NewRequest(http.MethodGet, "/api/events?since=-5", nil))
+	if recNeg.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative since, got %d", recNeg.Code)
+	}
+
+	// Valid -> 200
+	recOK := httptest.NewRecorder()
+	router.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/api/events?since=4", nil))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	// Resync required -> 410 Gone
+	h.SetEventsStore(fakeEventsStore{
+		page: game.EventsPage{CurrentSeq: 600},
+		err:  game.ErrResyncRequired,
+	})
+	recGone := httptest.NewRecorder()
+	router.ServeHTTP(recGone, httptest.NewRequest(http.MethodGet, "/api/events?since=0", nil))
+	if recGone.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone, got %d", recGone.Code)
+	}
+}
+
+func TestPatchMePublishesProfileUpdatedAndReadyzChecksBus(t *testing.T) {
+	store := newFakeSessionStore()
+	pub := &fakeEventPublisher{}
+	busReady := false
+
+	h := NewHandlers(store, fakePinger{}, fakePinger{}, nil)
+	h.SetEventBus(pub, func() bool { return busReady })
+	router := NewRouter(h, RouterConfig{
+		AllowedOrigins:         []string{"http://localhost:5173"},
+		RateLimitSessionPerMin: 10,
+		RateLimiter:            &fakeRateLimiter{},
+	})
+
+	// /readyz -> 503 when bus not ready
+	recNotReady := httptest.NewRecorder()
+	router.ServeHTTP(recNotReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recNotReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when bus unavailable, got %d", recNotReady.Code)
+	}
+
+	busReady = true
+	recReady := httptest.NewRecorder()
+	router.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("expected 200 when bus ready, got %d", recReady.Code)
+	}
+
+	// PATCH /api/me publishes profile_updated
+	_, token, _ := store.CreateAnonymous(context.Background())
+	req := httptest.NewRequest(http.MethodPatch, "/api/me", strings.NewReader(`{"displayName":"Grace"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if len(pub.events) != 1 || pub.events[0].Kind != protocol.BusKindProfileUpdated {
+		t.Fatalf("expected 1 profile_updated bus event, got %+v", pub.events)
 	}
 }
