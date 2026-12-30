@@ -135,7 +135,7 @@ sequenceDiagram
   end
 ```
 
-**One statement does the whole capture.** A writeable CTE locks the `blocks` row `FOR UPDATE`, updates it only if the shield has expired and the version matches, increments `board_meta.current_seq`, and inserts the event. The lock order is always block, then sequence row. PostgreSQL `NOW()` is the only clock.
+**One statement does the whole capture.** A writeable CTE locks the `blocks` row `FOR UPDATE`, updates it only if you do not already own it, the shield has expired and the version matches, increments `board_meta.current_seq`, and inserts the event. The lock order is always block, then sequence row. PostgreSQL `NOW()` is the only clock.
 
 **The Redis guard** checks idempotency before cooldown, so a retried request replays its original reply. If Redis is unavailable, captures fail closed with `SERVER_BUSY`.
 
@@ -265,7 +265,7 @@ Snapshot blocks are compact tuples: `[id, ownerIdx, version, lockedUntilMs]`, wh
 
 Requirements: Docker, Go 1.26+, Node 20+. Run each block from the repository root.
 
-Start Postgres and Redis (override ports with `POSTGRES_PORT` and `REDIS_PORT`):
+Start Postgres and Redis. If port 5432 or 6379 is taken, set `POSTGRES_PORT` or `REDIS_PORT` on this command, then use the same ports in `DATABASE_URL` and `REDIS_URL` (in `.env`) and in the `TEST_*` URLs below:
 
 ```bash
 docker compose up -d
@@ -274,7 +274,7 @@ docker compose up -d
 Start the backend on `:8080`:
 
 ```bash
-cp .env.example .env && set -a && source .env && set +a && cd backend && go run ./cmd/server
+[ -f .env ] || cp .env.example .env; set -a && source .env && set +a && cd backend && go run ./cmd/server
 ```
 
 Start the frontend on `:5173`, in a second terminal:
@@ -283,7 +283,7 @@ Start the frontend on `:5173`, in a second terminal:
 cd web && cp .env.example .env.local && npm install && npm run dev
 ```
 
-Open two tabs to race against yourself.
+To race against yourself, open a second player in a private window. A new tab in the same window reuses your saved session.
 
 ## Configuration
 
@@ -343,9 +343,11 @@ These are **localhost Docker loopback** numbers (macOS arm64), so cloud latency 
 
 ## Deploy
 
-The frontend and backend deploy separately. No live deployment yet.
+The frontend runs on Vercel and the backend on Render. The live URLs are at the top of this file.
 
-**Backend (Railway).** Set the root directory to `backend/`. It uses [Dockerfile](backend/Dockerfile) and [railway.toml](backend/railway.toml), with `/readyz` as the health check. Set `DATABASE_URL`, `REDIS_URL`, `ALLOWED_ORIGINS` (the exact Vercel origin) and `TRUST_PROXY=true`.
+**Backend (Render).** [render.yaml](render.yaml) is a blueprint that creates the API (from [Dockerfile](backend/Dockerfile)), PostgreSQL 16 and a Redis-compatible key-value store on free plans, with `/readyz` as the health check. It wires `DATABASE_URL` and `REDIS_URL` itself and sets `TRUST_PROXY=true`. `ALLOWED_ORIGINS` is the Vercel origin written in the file, so change it if you deploy your own copy. New commits deploy automatically.
+
+**Backend (Railway, alternative).** Set the root directory to `backend/`. It uses [railway.toml](backend/railway.toml). Set `DATABASE_URL`, `REDIS_URL`, `ALLOWED_ORIGINS` (the exact Vercel origin) and `TRUST_PROXY=true`.
 
 **Frontend (Vercel).** Set the root directory to `web/`. It uses [vercel.json](web/vercel.json) for the SPA rewrite and security headers. Set `VITE_API_URL` (`https://...`) and `VITE_WS_URL` (`wss://.../ws`).
 
